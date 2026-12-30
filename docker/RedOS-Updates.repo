@@ -1,0 +1,10 @@
+[updates]
+name=RedOS - Updates
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-RED-SOFT
+mirrorlist=file:///etc/yum.repos.d/mirrors-updates.txt
+fastestmirror=1
+enabled=1
+# см. комментарий в RedOS-Base.repo: sslverify=0 из-за неверифицируемой
+# цепочки сертификатов на repo3.red-soft.ru; целостность — через gpgcheck=1
+sslverify=0

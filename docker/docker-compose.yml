@@ -1,0 +1,11 @@
+services:
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-registry.red-soft.ru/redos8c/ubi:latest}
+    image: nginx-upload-module-test:redos80c
+    volumes:
+      - "..:/src"
+    command: sleep infinity

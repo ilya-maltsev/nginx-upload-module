@@ -1,4 +1,5 @@
 /*
+ * Copyright (C) 2026 Ilya Maltsev
  * Copyright (C) 2006, 2008 Valery Kholodkov
  * Client body reception code Copyright (c) 2002-2007 Igor Sysoev
  * Temporary file name generation code Copyright (c) 2002-2007 Igor Sysoev
@@ -7,7 +8,7 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <nginx.h>
-#include <stdio.h>
+#include <sys/wait.h>
 
 
 #if nginx_version >= 1011002
@@ -55,13 +56,13 @@ typedef ngx_md5_t MD5_CTX;
 #define X_CONTENT_RANGE_STRING                  "X-Content-Range:"
 #define SESSION_ID_STRING                       "Session-ID:"
 #define X_SESSION_ID_STRING                     "X-Session-ID:"
-#define CPROCSP_PATH                            "/opt/cprocsp/bin/amd64/cpverify -mk "
+#define CPROCSP_BIN                             "/opt/cprocsp/bin/amd64/cpverify"
+/* default ceiling for one cpverify run (gost_hash_timeout directive);
+ * a hung subprocess would block the whole worker */
+#define NGX_HTTP_UPLOAD_GOST_HASH_TIMEOUT_DEFAULT  30
 #define GR3411                                  "GR3411"
 #define GR3411_2012_256                         "GR3411_2012_256"
 #define GR3411_2012_512                         "GR3411_2012_512"
-#define ARG_GR3411                              " -alg GR3411 -inverted_halfbytes 1"                                                
-#define ARG_GR3411_2012_256                     " -alg GR3411_2012_256"
-#define ARG_GR3411_2012_512                     " -alg GR3411_2012_512"
 #define FORM_DATA_STRING                        "form-data"
 #define ATTACHMENT_STRING                       "attachment"
 #define FILENAME_STRING                         "filename=\""
@@ -197,6 +198,7 @@ typedef struct {
     ngx_flag_t                    tame_arrays;
     ngx_flag_t                    resumable_uploads;
     ngx_flag_t                    calculate_gost_hash;
+    ngx_uint_t                    gost_hash_timeout;
     ngx_flag_t                    empty_field_names;
     size_t                        limit_rate;
 
@@ -683,7 +685,19 @@ static ngx_command_t  ngx_http_upload_commands[] = { /* {{{ */
        ngx_conf_set_flag_slot,
        NGX_HTTP_LOC_CONF_OFFSET,
        offsetof(ngx_http_upload_loc_conf_t, calculate_gost_hash),
-       NULL }, 
+       NULL },
+
+     /*
+      * Seconds a single cpverify run may take before it is killed
+      * (0 disables the timeout)
+      */
+     { ngx_string("gost_hash_timeout"),
+       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_HTTP_LMT_CONF|NGX_HTTP_LIF_CONF
+                         |NGX_CONF_TAKE1,
+       ngx_conf_set_num_slot,
+       NGX_HTTP_LOC_CONF_OFFSET,
+       offsetof(ngx_http_upload_loc_conf_t, gost_hash_timeout),
+       NULL },
 	
 	
      /*
@@ -945,6 +959,21 @@ ngx_http_upload_handler(ngx_http_request_t *r)
 
 #if (NGX_HTTP_V2)
     if (r->stream) {
+        /*
+         * Same contract as the content_length_n check in
+         * ngx_http_read_upload_client_request_body(): an empty or unknown
+         * length body is only acceptable while the stream stays open (the
+         * core then marks the request chunked).  A HEADERS frame ending
+         * the stream with no body would otherwise reach the data handlers
+         * with no buffer at all.
+         */
+        if (r->headers_in.content_length_n <= 0
+            && !r->headers_in.chunked)
+        {
+            upload_shutdown_ctx(u);
+            return NGX_HTTP_BAD_REQUEST;
+        }
+
         r->request_body_no_buffering = 1;
 
         rc = ngx_http_read_client_request_body(r, ngx_http_upload_read_event_handler);
@@ -1121,6 +1150,33 @@ static ngx_int_t ngx_http_upload_add_headers(ngx_http_request_t *r, ngx_http_upl
     return NGX_OK;
 } /* }}} */
 
+/*
+ * A store/state path may contain variables (e.g. "upload_store /var/upload/
+ * $http_folder"), so the part contributed by the client must not contain a
+ * ".." sequence, which would let a request write or delete outside the
+ * configured base directory.
+ */
+static ngx_int_t /* {{{  */
+ngx_http_upload_validate_path_value(ngx_http_request_t *r, ngx_str_t *value) {
+    u_char *p, *last;
+
+    p = value->data;
+    last = value->data + value->len;
+
+    while((size_t)(last - p) >= 2) {
+        if(p[0] == '.' && p[1] == '.') {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "store path contains an invalid \"..\" sequence - \"%V\"",
+                          value);
+            return NGX_ERROR;
+        }
+
+        p++;
+    }
+
+    return NGX_OK;
+} /* }}} */
+
 static ngx_int_t /* {{{  */
 ngx_http_upload_eval_path(ngx_http_request_t *r) {
     ngx_http_upload_ctx_t       *u;
@@ -1140,6 +1196,10 @@ ngx_http_upload_eval_path(ngx_http_request_t *r) {
 
         if(ngx_http_complex_value(r, &ulcf->store_path->dynamic, &value) != NGX_OK) {
             return NGX_ERROR;
+        }
+
+        if(ngx_http_upload_validate_path_value(r, &value) != NGX_OK) {
+            return NGX_HTTP_BAD_REQUEST;
         }
 
         u->store_path->name.data = value.data;
@@ -1163,7 +1223,7 @@ ngx_http_upload_eval_state_path(ngx_http_request_t *r) {
 
     if(ulcf->state_store_path->is_dynamic) {
         u->state_store_path = ngx_pcalloc(r->pool, sizeof(ngx_path_t));
-        if(u->store_path == NULL) {
+        if(u->state_store_path == NULL) {
             return NGX_ERROR;
         }
 
@@ -1171,6 +1231,10 @@ ngx_http_upload_eval_state_path(ngx_http_request_t *r) {
 
         if(ngx_http_complex_value(r, &ulcf->state_store_path->dynamic, &value) != NGX_OK) {
             return NGX_ERROR;
+        }
+
+        if(ngx_http_upload_validate_path_value(r, &value) != NGX_OK) {
+            return NGX_HTTP_BAD_REQUEST;
         }
 
         u->state_store_path->name.data = value.data;
@@ -1214,8 +1278,11 @@ search_headers_in(ngx_http_request_t *r, u_char *name, size_t len) {
 
         /*
         Just compare the lengths and then the names case insensitively.
+        Header keys are not NUL-terminated, so compare exactly len bytes.
         */
-        if (len != h[i].key.len || ngx_strcasecmp(name, h[i].key.data) != 0) {
+        if (len != h[i].key.len
+            || ngx_strncasecmp(name, h[i].key.data, len) != 0)
+        {
             /* This header doesn't match. */
             continue;
         }
@@ -1251,7 +1318,7 @@ static ngx_int_t ngx_http_upload_delete_handler(ngx_http_request_t *r, ngx_http_
      } else if(ngx_http_upload_validate_session_id(&folder->value) != NGX_OK)
      {
          ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                       "Folder header is malformed - \"%s\"", folder->value.data);
+                       "Folder header is malformed - \"%V\"", &folder->value);
          return NGX_HTTP_BAD_REQUEST;
      }
      
@@ -1263,7 +1330,7 @@ static ngx_int_t ngx_http_upload_delete_handler(ngx_http_request_t *r, ngx_http_
      } else if(ngx_http_upload_validate_session_id(&filename->value) != NGX_OK)
      {
          ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                       "Filename header is malformed - \"%s\"", filename->value.data);
+                       "Filename header is malformed - \"%V\"", &filename->value);
          return NGX_HTTP_BAD_REQUEST;
      }
     
@@ -1525,15 +1592,22 @@ static ngx_int_t ngx_http_upload_body_handler(ngx_http_request_t *r) { /* {{{ */
     for(cl = ctx->chain ; cl ; cl = cl->next)
         r->headers_in.content_length_n += (cl->buf->last - cl->buf->pos);
 
-    r->headers_in.content_length->value.data = ngx_palloc(r->pool, NGX_OFF_T_LEN);
+    /*
+     * On HTTP/2 (and above) a request may carry no Content-Length header at
+     * all; rewrite the header value only when it is present, the forwarded
+     * length itself is taken from content_length_n.
+     */
+    if (r->headers_in.content_length != NULL) {
+        r->headers_in.content_length->value.data = ngx_palloc(r->pool, NGX_OFF_T_LEN);
 
-    if (r->headers_in.content_length->value.data == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        if (r->headers_in.content_length->value.data == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        r->headers_in.content_length->value.len =
+            ngx_sprintf(r->headers_in.content_length->value.data, "%O", r->headers_in.content_length_n)
+                - r->headers_in.content_length->value.data;
     }
-
-    r->headers_in.content_length->value.len =
-        ngx_sprintf(r->headers_in.content_length->value.data, "%O", r->headers_in.content_length_n)
-            - r->headers_in.content_length->value.data;
 
 #if defined nginx_version && nginx_version >= 8011
     r->main->count--;
@@ -1571,6 +1645,48 @@ ngx_http_upload_process_field_templates(
                                    t->value_values->elts) == NULL) {
             return NGX_UPLOAD_SCRIPTERROR;
     }
+    return NGX_OK;
+}
+
+/*
+ * Create every directory level named by a hashed file name.
+ *
+ * ngx_create_hashed_filename() only rewrites the name; it never creates the
+ * directories it names.  For temp files the core recovers by retrying the
+ * open through ngx_create_path(), but the resumable-upload state file is
+ * opened directly by merge_ranges(), so on a fresh installation every
+ * hashed level has to be created here first.  Already existing levels are
+ * not an error (mirrors the store-base mkdir in start_handler).
+ */
+static ngx_int_t
+ngx_http_upload_create_state_dirs(u_char *name, ngx_log_t *log)
+{
+    u_char     c, *p;
+    ngx_err_t  err;
+
+    for (p = name + 1; *p; p++) {
+        if (*p != '/') {
+            continue;
+        }
+
+        c = *p;
+        *p = '\0';
+
+        if (ngx_create_dir(name, 0700) == NGX_FILE_ERROR) {
+            err = ngx_errno;
+
+            if (err != NGX_EEXIST) {
+                *p = c;
+
+                ngx_log_error(NGX_LOG_ERR, log, err,
+                              "failed to create state directory \"%s\"", name);
+                return NGX_ERROR;
+            }
+        }
+
+        *p = c;
+    }
+
     return NGX_OK;
 }
 
@@ -1651,6 +1767,12 @@ static ngx_int_t ngx_http_upload_start_handler(ngx_http_upload_ctx_t *u) { /* {{
 
                 ngx_log_debug1(NGX_LOG_DEBUG_CORE, file->log, 0,
                                "hashed path of state file: %s", state_file->name.data);
+
+                if(ngx_http_upload_create_state_dirs(state_file->name.data,
+                                                     r->connection->log) != NGX_OK)
+                {
+                    return NGX_UPLOAD_IOERROR;
+                }
             }
 
 		
@@ -1834,6 +1956,267 @@ cleanup_file:
     return rc;
 } /* }}} */
 
+static volatile sig_atomic_t  ngx_http_upload_gost_timeout;
+
+
+/*
+ * Installed for SIGALRM only while the subprocess runs.  The worker's own
+ * setitimer(ITIMER_REAL) also raises SIGALRM (si_code SI_TIMER), so it must
+ * not be mistaken for our alarm() (si_code SI_USER).
+ */
+static void
+ngx_http_upload_gost_sigalrm(int signo, siginfo_t *info, void *ucontext)
+{
+    (void) signo;
+    (void) ucontext;
+
+    if (info == NULL || info->si_code != SI_TIMER) {
+        ngx_http_upload_gost_timeout = 1;
+    }
+}
+
+
+/*
+ * Compute the GOST hash of the stored file with the CryptoPro utility.
+ *
+ * The utility is executed directly via fork/exec with the file path passed
+ * as a single argv element, so that data derived from the request (store
+ * path variables, session id) never reaches a shell.  The first line of
+ * stdout is captured with fgets() semantics: up to hash_len bytes, stopping
+ * after a line feed; the returned hash_len-byte buffer is zeroed, so a short
+ * line is NUL-padded.  Returns NULL when the utility could not be run,
+ * produced no output, timed out, or did not exit successfully.
+ */
+static u_char *
+ngx_http_upload_gost_hash(ngx_http_request_t *r, ngx_str_t *path,
+    ngx_str_t *mode, size_t hash_len)
+{
+    u_char      *argv[8];
+    u_char      *line, *p, *last, *lf;
+    ngx_uint_t   argc, sig;
+    int          fds[2], status, timed_out;
+    pid_t        pid, wp;
+    sigset_t     set, oldset;
+    struct sigaction  sa, old_sa;
+    ssize_t      n;
+    ngx_uint_t   timeout;
+    ngx_http_upload_loc_conf_t  *ulcf =
+        ngx_http_get_module_loc_conf(r, ngx_http_upload_module);
+
+    /*
+     * gost_hash_timeout directive; alarm() takes an unsigned int, so cap
+     * the configured value instead of letting it wrap into a tiny timeout.
+     */
+    timeout = ulcf->gost_hash_timeout;
+
+    if (timeout > (ngx_uint_t) UINT_MAX) {
+        timeout = (ngx_uint_t) UINT_MAX;
+    }
+
+    argv[0] = (u_char *) CPROCSP_BIN;
+    argv[1] = (u_char *) "-mk";
+    argv[2] = path->data;
+    argc = 3;
+
+    if (mode->len >= sizeof(GR3411_2012_256) - 1
+        && !ngx_strncasecmp(mode->data, (u_char*) GR3411_2012_256,
+            sizeof(GR3411_2012_256) - 1))
+    {
+        argv[argc++] = (u_char *) "-alg";
+        argv[argc++] = (u_char *) GR3411_2012_256;
+
+    } else if (mode->len >= sizeof(GR3411_2012_512) - 1
+        && !ngx_strncasecmp(mode->data, (u_char*) GR3411_2012_512,
+            sizeof(GR3411_2012_512) - 1))
+    {
+        argv[argc++] = (u_char *) "-alg";
+        argv[argc++] = (u_char *) GR3411_2012_512;
+
+    } else {
+        argv[argc++] = (u_char *) "-alg";
+        argv[argc++] = (u_char *) GR3411;
+        argv[argc++] = (u_char *) "-inverted_halfbytes";
+        argv[argc++] = (u_char *) "1";
+    }
+
+    argv[argc] = NULL;
+
+    line = ngx_pcalloc(r->pool, hash_len + 1);
+    if (line == NULL) {
+        return NULL;
+    }
+
+    if (pipe(fds) == -1) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno,
+                      "pipe() failed while running \"" CPROCSP_BIN "\"");
+        return NULL;
+    }
+
+    /*
+     * Block SIGCHLD around fork() so that the child cannot exit between
+     * fork() and waitpid() unnoticed.
+     */
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+
+    if (sigprocmask(SIG_BLOCK, &set, &oldset) == -1) {
+        close(fds[0]);
+        close(fds[1]);
+        return NULL;
+    }
+
+    pid = fork();
+
+    if (pid == -1) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno,
+                      "fork() failed while running \"" CPROCSP_BIN "\"");
+        close(fds[0]);
+        close(fds[1]);
+        (void) sigprocmask(SIG_SETMASK, &oldset, NULL);
+        return NULL;
+    }
+
+    if (pid == 0) {
+        /* child: default signal dispositions, stdout into the pipe */
+        for (sig = 1; sig < (ngx_uint_t) NSIG; sig++) {
+            (void) signal(sig, SIG_DFL);
+        }
+
+        if (dup2(fds[1], STDOUT_FILENO) != -1) {
+            close(fds[0]);
+            close(fds[1]);
+
+            execv((char *) argv[0], (char * const *) argv);
+        }
+
+        _exit(127);
+    }
+
+    close(fds[1]);
+
+    /*
+     * cpverify talks to the CryptoPro container layer and can hang forever
+     * on a wedged license or smartcard; this code blocks the whole worker,
+     * so bound the subprocess with alarm().  No SA_RESTART: the flag alone
+     * would go unnoticed until read()/waitpid() are interrupted.
+     */
+    timed_out = 0;
+    ngx_http_upload_gost_timeout = 0;
+
+    ngx_memzero(&sa, sizeof(sa));
+    sa.sa_sigaction = ngx_http_upload_gost_sigalrm;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+
+    if (sigaction(SIGALRM, &sa, &old_sa) == -1) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno,
+                      "sigaction(SIGALRM) failed while running \"" CPROCSP_BIN "\"");
+        close(fds[0]);
+        (void) kill(pid, SIGKILL);
+
+        while (waitpid(pid, &status, 0) == -1 && ngx_errno == NGX_EINTR) { /* void */ }
+
+        (void) sigprocmask(SIG_SETMASK, &oldset, NULL);
+        return NULL;
+    }
+
+    if (timeout > 0) {
+        (void) alarm(timeout);
+    }
+
+    /* capture the first line of output */
+    p = line;
+    last = line + hash_len;
+
+    for ( ;; ) {
+        if (p == last) {
+            break;
+        }
+
+        n = read(fds[0], p, last - p);
+
+        if (n == 0) {
+            break;
+        }
+
+        if (n == -1) {
+            if (ngx_errno == NGX_EINTR) {
+                if (ngx_http_upload_gost_timeout) {
+                    timed_out = 1;
+                    break;
+                }
+
+                continue;
+            }
+
+            break;
+        }
+
+        lf = (u_char *) memchr(p, '\n', n);
+
+        if (lf != NULL) {
+            p = lf + 1;
+            break;
+        }
+
+        p += n;
+    }
+
+    close(fds[0]);
+
+    status = 0;
+
+    if (timed_out) {
+        (void) kill(pid, SIGKILL);
+    }
+
+    do {
+        wp = waitpid(pid, &status, 0);
+
+        if (wp == -1 && ngx_errno == NGX_EINTR && ngx_http_upload_gost_timeout) {
+            /* the deadline passed while reaping: make sure the child dies */
+            (void) kill(pid, SIGKILL);
+        }
+
+    } while (wp == -1 && ngx_errno == NGX_EINTR);
+
+    (void) alarm(0);
+    (void) sigaction(SIGALRM, &old_sa, NULL);
+
+    (void) sigprocmask(SIG_SETMASK, &oldset, NULL);
+
+    if (wp == -1) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno,
+                      "waitpid() failed while running \"" CPROCSP_BIN "\"");
+        (void) kill(pid, SIGKILL);
+        return NULL;
+    }
+
+    if (timed_out) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "\"" CPROCSP_BIN "\" timed out after %uA s", timeout);
+        return NULL;
+    }
+
+    if (p == line) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "command can't be executed - \"" CPROCSP_BIN " -mk %V\"",
+                      path);
+        return NULL;
+    }
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        /* a failed run produces no usable hash: publish nothing */
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "\"" CPROCSP_BIN "\" did not exit successfully (raw status %i)",
+                      status);
+        return NULL;
+    }
+
+    return line;
+}
+
+
 static void ngx_http_upload_finish_handler(ngx_http_upload_ctx_t *u) { /* {{{ */
     ngx_http_upload_field_template_t    *af;
     ngx_str_t   aggregate_field_name, aggregate_field_value;
@@ -1843,7 +2226,11 @@ static void ngx_http_upload_finish_handler(ngx_http_upload_ctx_t *u) { /* {{{ */
     ngx_int_t   rc;
     ngx_upload_cleanup_t  *ucln;
 
-    if(u->is_file) {
+    /*
+     * u->cln is allocated by the start handler; a file that was never
+     * started has no output fd and no cleanup record to finalize.
+     */
+    if(u->is_file && u->cln != NULL) {
         ucln = u->cln->data;
         ucln->fd = -1;
 
@@ -1922,140 +2309,11 @@ static void ngx_http_upload_finish_handler(ngx_http_upload_ctx_t *u) { /* {{{ */
         if (ngx_http_upload_add_headers(r, ulcf) != NGX_OK) {
             goto rollback;
         }
-	    
-        if(ulcf->calculate_gost_hash) {
-            
-            ngx_file_t               *file = &u->output_file;
-            ngx_str_t                command, mode, hash;
-            ngx_table_elt_t          *header_mode;
-            ngx_table_elt_t          *h;
-            char *cmd;
-            int bufsize;
-
-            FILE *fp;            
-            
-
-         
-            header_mode = search_headers_in(r,(u_char *) "Hash-Mode", sizeof("Hash-Mode") - 1);   
-            if (header_mode != NULL) {
-           
-                mode.len = header_mode->value.len;
-                mode.data = ngx_pcalloc(r->pool, mode.len + 1);
-            
-                if(mode.data == NULL)
-                    //return NGX_UPLOAD_NOMEM;
-                    ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno, "Error - NGX_UPLOAD_NOMEM");
-                    
-                    ngx_memcpy(mode.data, header_mode->value.data, mode.len);
-                    command.len = sizeof(CPROCSP_PATH) - 1;
-                    command.data = ngx_pcalloc(r->pool, command.len  + 1);
-                
-                if(!ngx_strncasecmp(mode.data, (u_char*) GR3411_2012_256,
-                    sizeof(GR3411_2012_256) - 1)) {
-                    
-
-                    command.len = sizeof(CPROCSP_PATH) - 1 + file->name.len + sizeof(ARG_GR3411_2012_256) - 1;
-                    command.data = ngx_pcalloc(r->pool, command.len + 1);
-                    ngx_memcpy(command.data, (u_char *)  CPROCSP_PATH, sizeof(CPROCSP_PATH) - 1);
-                    ngx_memcpy(command.data + sizeof(CPROCSP_PATH) - 1, file->name.data, file->name.len + 1 );
-                    ngx_memcpy(command.data + sizeof(CPROCSP_PATH) + file->name.len - 1, (u_char *)  ARG_GR3411_2012_256, sizeof(ARG_GR3411_2012_256) - 1);
-                    //ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno, "command is - \"%s\"", command.data);
-                    bufsize = 65;
-
-                    
-                } else if (!ngx_strncasecmp(mode.data, (u_char*) GR3411_2012_512,
-                    sizeof(GR3411_2012_512) - 1)) {
-                    
-                    command.len = sizeof(CPROCSP_PATH) - 1 + file->name.len + sizeof(ARG_GR3411_2012_512) - 1;
-                    command.data = ngx_pcalloc(r->pool, command.len + 1);     
-                    ngx_memcpy(command.data, (u_char *)  CPROCSP_PATH, sizeof(CPROCSP_PATH) - 1);
-                    ngx_memcpy(command.data + sizeof(CPROCSP_PATH) - 1, file->name.data, file->name.len + 1 );
-                    ngx_memcpy(command.data + sizeof(CPROCSP_PATH) + file->name.len - 1, (u_char *)  ARG_GR3411_2012_512, sizeof(ARG_GR3411_2012_512) - 1);
-                    //ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno, "command is - \"%s\"", command.data);                    
-                    bufsize = 129;
-
-                } else if (!ngx_strncasecmp(mode.data, (u_char*) GR3411,
-                    sizeof(GR3411) - 1)) {
-                    
-                    command.len = sizeof(CPROCSP_PATH) - 1 + file->name.len + sizeof(ARG_GR3411) - 1;
-                    command.data = ngx_pcalloc(r->pool, command.len + 1);
-                    
-                    ngx_memcpy(command.data, (u_char *)  CPROCSP_PATH, sizeof(CPROCSP_PATH) - 1);
-                    ngx_memcpy(command.data + sizeof(CPROCSP_PATH) - 1, file->name.data, file->name.len + 1 );
-                    ngx_memcpy(command.data + sizeof(CPROCSP_PATH) + file->name.len - 1, (u_char *)  ARG_GR3411, sizeof(ARG_GR3411) - 1);
-                    //ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno, "command is - \"%s\"", command.data);               
-                    bufsize = 65;
-
-                    
-                } else {
-                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                "Hash-Mode is malformed - \"%s\", allowed only: GR3411_2012_256, GR3411_2012_512 or GR3411", 
-                                header_mode->value.data);
-                    //return NGX_HTTP_BAD_REQUEST;
-
-                    bufsize = 0;
-                }
-                
-                
-
-                if (bufsize != 0) {
-                    cmd = ngx_pcalloc(r->pool, command.len + 1);
-                    ngx_memcpy(cmd, command.data, command.len);
-                    //ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,"cmd is - \"%s\"",cmd);
-                    if ((fp = popen(cmd, "r")) == NULL) {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno
-                        , "command can't be executed - \"%s\""
-                        , command.data
-                        );    
-                        
-                    } else {
-                        h = ngx_list_push(&r->headers_out.headers);     
-                        if(h != NULL) {
-                            if (bufsize == 65) {
-                                char buf[65];
-				if (fgets(buf, bufsize, fp) != NULL) {
-                                    hash.len = sizeof(buf) - 1;
-                                    hash.data = ngx_pcalloc(r->pool, hash.len + 1);
-                                    ngx_memcpy(hash.data, buf, sizeof(buf));
-                                
-                                    h->hash = 1;
-                                    h->value = hash;
-                                    ngx_str_set(&h->key, "GOST-Hash");
-                                    //ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno, "hash.len is - \"%i\", h->value.len - \"%i\"   ", hash.len, h->value.len);
-				}
-                              } else {
-                                char buf[129];
-				if (fgets(buf, bufsize, fp) != NULL) {
-                                    hash.len = sizeof(buf) - 1;
-                                    hash.data = ngx_pcalloc(r->pool, hash.len + 1);
-                                    ngx_memcpy(hash.data, buf, sizeof(buf));
-                                
-                                    h->hash = 1;
-                                    h->value = hash;
-                                    ngx_str_set(&h->key, "GOST-Hash");
-                                    //ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno, "hash.len is - \"%i\", h->value.len - \"%i\"   ", hash.len, h->value.len);
-				}
-                            }  
-
-                        //ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno, "header_value -  \"%V\", value.len - \"%i\", value.key - \"%V\"", 
-                                      //&h->value, h->value.len, &h->key );
-                        } 
-                    
-                    }
-                    if(pclose(fp))  {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                    "Command not found or exited with error status");
-
-                    } /*else {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                    "Command executed successful");
-                    }*/
-                }
-            } 
-
-        }
-	    
-	    
+        /*
+         * Aggregate fields are processed before the GOST hash on purpose:
+         * hashing spawns a subprocess whose output header must not be able
+         * to survive a rollback triggered by a later failure.
+         */
         if(ulcf->aggregate_field_templates) {
             af = ulcf->aggregate_field_templates->elts;
             for (i = 0; i < ulcf->aggregate_field_templates->nelts; i++) {
@@ -2071,6 +2329,66 @@ static void ngx_http_upload_finish_handler(ngx_http_upload_ctx_t *u) { /* {{{ */
                     goto rollback;
             }
         }
+
+        if(ulcf->calculate_gost_hash) {
+
+            ngx_file_t               *file = &u->output_file;
+            ngx_str_t                 hash;
+            ngx_table_elt_t          *header_mode;
+            ngx_table_elt_t          *h;
+            u_char                   *hash_data;
+            size_t                    hash_len;
+
+            hash_len = 0;
+
+            header_mode = search_headers_in(r,(u_char *) "Hash-Mode", sizeof("Hash-Mode") - 1);
+
+            if (header_mode != NULL) {
+
+                if (header_mode->value.len >= sizeof(GR3411_2012_256) - 1
+                    && !ngx_strncasecmp(header_mode->value.data,
+                        (u_char*) GR3411_2012_256, sizeof(GR3411_2012_256) - 1))
+                {
+                    hash_len = 64;
+
+                } else if (header_mode->value.len >= sizeof(GR3411_2012_512) - 1
+                    && !ngx_strncasecmp(header_mode->value.data,
+                        (u_char*) GR3411_2012_512, sizeof(GR3411_2012_512) - 1))
+                {
+                    hash_len = 128;
+
+                } else if (header_mode->value.len >= sizeof(GR3411) - 1
+                    && !ngx_strncasecmp(header_mode->value.data,
+                        (u_char*) GR3411, sizeof(GR3411) - 1))
+                {
+                    hash_len = 64;
+
+                } else {
+                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                                "Hash-Mode is malformed - \"%V\", allowed only: GR3411_2012_256, GR3411_2012_512 or GR3411",
+                                &header_mode->value);
+                }
+
+                if (hash_len != 0) {
+                    hash_data = ngx_http_upload_gost_hash(r, &file->name,
+                                                          &header_mode->value,
+                                                          hash_len);
+
+                    if (hash_data != NULL) {
+                        h = ngx_list_push(&r->headers_out.headers);
+
+                        if (h != NULL) {
+                            hash.len = hash_len;
+                            hash.data = hash_data;
+
+                            h->hash = 1;
+                            h->value = hash;
+                            ngx_str_set(&h->key, "GOST-Hash");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Checkpoint current output chain state
@@ -2084,7 +2402,8 @@ rollback:
 static void ngx_http_upload_abort_handler(ngx_http_upload_ctx_t *u) { /* {{{ */
     ngx_upload_cleanup_t  *ucln;
 
-    if(u->is_file) {
+    /* see the u->cln note in ngx_http_upload_finish_handler() */
+    if(u->is_file && u->cln != NULL) {
         /*
          * Upload of a part could be aborted due to temporary reasons, thus
          * next body part will be potentially processed successfuly.
@@ -2289,7 +2608,15 @@ static ngx_int_t ngx_http_upload_add_range(ngx_http_upload_merger_state_t *ms, n
         range_n->end,
         range_n->total);
 
-    if(*ms->range_header_buffer_pos < ms->range_header_buffer_end) {
+    /*
+     * Append the range to the header only while a full entry still fits,
+     * worst case ",%O-%O/%O" = 3 separators + 3 * NGX_OFF_T_LEN; a partial
+     * ngx_sprintf() would run past the end of the fixed-size buffer
+     * (range_header_buffer_end is one-past-the-end, see ~line 4330)
+     */
+    if(*ms->range_header_buffer_pos + 3 + 3 * NGX_OFF_T_LEN
+       <= ms->range_header_buffer_end)
+    {
         *ms->range_header_buffer_pos = ngx_sprintf(*ms->range_header_buffer_pos,
             ms->first_range ? "%O-%O/%O" : ",%O-%O/%O",
             range_n->start,
@@ -2319,6 +2646,12 @@ ngx_http_upload_buf_merge_range(ngx_http_upload_merger_state_t *ms, ngx_http_upl
             c = *p++;
 
             if(c >= '0' && c <= '9') {
+                if(*field > (NGX_MAX_OFF_T_VALUE - (c - '0')) / 10) {
+                    ngx_log_debug0(NGX_LOG_DEBUG_CORE, ms->log, 0,
+                                   "range value overflow while parsing range");
+                    return NGX_ERROR;
+                }
+
                 (*field) = (*field) * 10 + (c - '0');
             }
             else if(c == '-') {
@@ -2419,7 +2752,7 @@ ngx_http_upload_buf_merge_range(ngx_http_upload_merger_state_t *ms, ngx_http_upl
             }
             else {
                 ngx_log_debug1(NGX_LOG_DEBUG_CORE, ms->log, 0,
-                               "unexpected character %c", *p);
+                               "unexpected character %c", c);
                 return NGX_ERROR;
             }
         }
@@ -2460,7 +2793,6 @@ ngx_http_upload_merge_ranges(ngx_http_upload_ctx_t *u, ngx_http_upload_range_t *
     ngx_http_upload_merger_state_t ms;
     off_t        remaining;
     ssize_t      rc;
-    __attribute__((__unused__)) int result;
     ngx_buf_t    in_buf;
     ngx_buf_t    out_buf;
     ngx_http_upload_loc_conf_t  *ulcf = ngx_http_get_module_loc_conf(u->request, ngx_http_upload_module);
@@ -2477,7 +2809,12 @@ ngx_http_upload_merge_ranges(ngx_http_upload_ctx_t *u, ngx_http_upload_range_t *
 
     ngx_lock_fd(state_file->fd);
 
-    ngx_fd_info(state_file->fd, &state_file->info);
+    if(ngx_fd_info(state_file->fd, &state_file->info) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, u->log, ngx_errno,
+                      "failed to stat state file \"%V\"", &state_file->name);
+        rc = NGX_ERROR;
+        goto failed;
+    }
 
     state_file->offset = 0;
     state_file->log = u->log;
@@ -2515,6 +2852,8 @@ ngx_http_upload_merge_ranges(ngx_http_upload_ctx_t *u, ngx_http_upload_range_t *
             rc = ngx_read_file(state_file, in_buf.pos, remaining, state_file->offset);
 
             if(rc < 0 || rc != remaining) {
+                /* a short read is a failure, not a positive return code */
+                rc = NGX_ERROR;
                 goto failed;
             }
 
@@ -2527,6 +2866,8 @@ ngx_http_upload_merge_ranges(ngx_http_upload_ctx_t *u, ngx_http_upload_range_t *
             rc = ngx_write_file(state_file, out_buf.pos, out_buf.last - out_buf.pos, out_buf.file_pos);
 
             if(rc < 0 || rc != out_buf.last - out_buf.pos) {
+                /* a short write is a failure, not a positive return code */
+                rc = NGX_ERROR;
                 goto failed;
             }
 
@@ -2547,6 +2888,8 @@ ngx_http_upload_merge_ranges(ngx_http_upload_ctx_t *u, ngx_http_upload_range_t *
         rc = ngx_write_file(state_file, out_buf.pos, out_buf.last - out_buf.pos, out_buf.file_pos);
 
         if(rc < 0 || rc != out_buf.last - out_buf.pos) {
+            /* a short write is a failure, not a positive return code */
+            rc = NGX_ERROR;
             goto failed;
         }
 
@@ -2554,7 +2897,12 @@ ngx_http_upload_merge_ranges(ngx_http_upload_ctx_t *u, ngx_http_upload_range_t *
     }
 
     if(out_buf.file_pos < state_file->info.st_size) {
-        result = ftruncate(state_file->fd, out_buf.file_pos);
+        if(ftruncate(state_file->fd, out_buf.file_pos) == NGX_FILE_ERROR) {
+            ngx_log_error(NGX_LOG_ERR, u->log, ngx_errno,
+                          "failed to truncate state file \"%V\"", &state_file->name);
+            rc = NGX_ERROR;
+            goto failed;
+        }
     }
 
     rc = ms.complete_ranges ? NGX_OK : NGX_AGAIN;
@@ -2582,6 +2930,7 @@ ngx_http_upload_create_loc_conf(ngx_conf_t *cf)
     conf->tame_arrays = NGX_CONF_UNSET;
     conf->resumable_uploads = NGX_CONF_UNSET;
     conf->calculate_gost_hash = NGX_CONF_UNSET;
+    conf->gost_hash_timeout = NGX_CONF_UNSET_UINT;
     conf->empty_field_names = NGX_CONF_UNSET;
 
     conf->buffer_size = NGX_CONF_UNSET_SIZE;
@@ -2637,6 +2986,15 @@ ngx_http_upload_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               prev->merge_buffer_size,
                               (size_t) ngx_pagesize >> 1);
 
+    /*
+     * The state file merge splits this buffer into an output half and an
+     * input half; anything smaller than half a page leaves no room for a
+     * range line in either half, so clamp to the built-in default
+     */
+    if(conf->merge_buffer_size < ((size_t) ngx_pagesize >> 1)) {
+        conf->merge_buffer_size = (size_t) ngx_pagesize >> 1;
+    }
+
     ngx_conf_merge_size_value(conf->range_header_buffer_size,
                               prev->range_header_buffer_size,
                               (size_t) 256);
@@ -2673,7 +3031,10 @@ ngx_http_upload_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     if(conf->calculate_gost_hash == NGX_CONF_UNSET) {
         conf->calculate_gost_hash = (prev->calculate_gost_hash != NGX_CONF_UNSET) ?
             prev->calculate_gost_hash : 0;
-    }    
+    }
+
+    ngx_conf_merge_uint_value(conf->gost_hash_timeout,
+        prev->gost_hash_timeout, NGX_HTTP_UPLOAD_GOST_HASH_TIMEOUT_DEFAULT);
 
     if(conf->empty_field_names == NGX_CONF_UNSET) {
         conf->empty_field_names = (prev->empty_field_names != NGX_CONF_UNSET) ?
@@ -2764,6 +3125,11 @@ ngx_http_upload_variable(ngx_http_request_t *r,
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
 
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
     value = (ngx_str_t *) ((char *) u + data);
 
     v->data = value->data;
@@ -2816,6 +3182,11 @@ ngx_http_upload_md5_variable(ngx_http_request_t *r,
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
 
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
     if(u->md5_ctx == NULL || u->partial_content) {
         v->not_found = 1;
         return NGX_OK;
@@ -2830,6 +3201,11 @@ ngx_http_upload_sha1_variable(ngx_http_request_t *r,
     ngx_http_upload_ctx_t  *u;
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
+
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
 
     if(u->sha1_ctx == NULL || u->partial_content) {
         v->not_found = 1;
@@ -2847,6 +3223,11 @@ ngx_http_upload_sha256_variable(ngx_http_request_t *r,
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
 
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
     if(u->sha256_ctx == NULL || u->partial_content) {
         v->not_found = 1;
         return NGX_OK;
@@ -2862,6 +3243,11 @@ ngx_http_upload_sha512_variable(ngx_http_request_t *r,
     ngx_http_upload_ctx_t  *u;
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
+
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
 
     if(u->sha512_ctx == NULL || u->partial_content) {
         v->not_found = 1;
@@ -2880,6 +3266,11 @@ ngx_http_upload_crc32_variable(ngx_http_request_t *r,
     uint32_t               *value;
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
+
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
 
     if(u->partial_content) {
         v->not_found = 1;
@@ -2912,6 +3303,11 @@ ngx_http_upload_file_size_variable(ngx_http_request_t *r,
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
 
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
     value = (off_t *) ((char *) u + data);
 
     p = ngx_palloc(r->pool, NGX_OFF_T_LEN);
@@ -2938,6 +3334,11 @@ ngx_http_upload_content_range_variable_set(ngx_http_request_t *r,
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
 
+    if(u == NULL) {
+        /* no upload in progress on this request: nothing to parse into */
+        return;
+    }
+
     value = (ngx_http_upload_range_t *) ((char *) u + data);
 
     val.len = v->len;
@@ -2958,6 +3359,11 @@ ngx_http_upload_content_range_variable(ngx_http_request_t *r,
     ngx_http_upload_range_t *value;
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
+
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
 
     value = (ngx_http_upload_range_t *) ((char *) u + data);
 
@@ -2987,6 +3393,11 @@ ngx_http_upload_uint_variable(ngx_http_request_t *r,
     ngx_uint_t             *value;
 
     u = ngx_http_get_module_ctx(r, ngx_http_upload_module);
+
+    if(u == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
 
     value = (ngx_uint_t *) ((char *) u + data);
 
@@ -3872,65 +4283,75 @@ ngx_http_process_request_body(ngx_http_request_t *r, ngx_chain_t *body)
 } /* }}} */
 
 static ngx_int_t upload_parse_content_disposition(ngx_http_upload_ctx_t *upload_ctx, ngx_str_t *content_disposition) { /* {{{ */
-    char *filename_start, *filename_end;
-    char *fieldname_start, *fieldname_end;
-    char *p, *q;
+    u_char *filename_start, *filename_end;
+    u_char *fieldname_start, *fieldname_end;
+    u_char *start, *last;
 
-    p = (char*)content_disposition->data;
+    start = content_disposition->data;
+    last = start + content_disposition->len;
 
-    if(strncasecmp(FORM_DATA_STRING, p, sizeof(FORM_DATA_STRING)-1) && 
-            strncasecmp(ATTACHMENT_STRING, p, sizeof(ATTACHMENT_STRING)-1)) {
+    /*
+     * The value may come straight from a request header and therefore be
+     * not NUL-terminated: every scan below is bounded by content_disposition->len
+     */
+    if(!((content_disposition->len >= sizeof(FORM_DATA_STRING) - 1
+            && ngx_strncasecmp(start, (u_char*) FORM_DATA_STRING,
+                sizeof(FORM_DATA_STRING) - 1) == 0)
+        || (content_disposition->len >= sizeof(ATTACHMENT_STRING) - 1
+            && ngx_strncasecmp(start, (u_char*) ATTACHMENT_STRING,
+                sizeof(ATTACHMENT_STRING) - 1) == 0)))
+    {
         ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                        "Content-Disposition is not form-data or attachment");
         return NGX_UPLOAD_MALFORMED;
     }
 
-    filename_start = strstr(p, FILENAME_STRING);
+    filename_start = ngx_strnstr(start, FILENAME_STRING, last - start);
 
-    if(filename_start != 0) {
-        
-        filename_start += sizeof(FILENAME_STRING)-1;
+    if(filename_start != NULL) {
 
-        filename_end = filename_start + strcspn(filename_start, "\"");
+        filename_start += sizeof(FILENAME_STRING) - 1;
 
-        if(*filename_end != '\"') {
+        filename_end = (u_char *) memchr(filename_start, '"', last - filename_start);
+
+        if(filename_end == NULL) {
             ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                            "malformed filename in part header");
             return NGX_UPLOAD_MALFORMED;
         }
 
         /*
-         * IE sends full path, strip path from filename 
+         * IE sends full path, strip path from filename
          * Also strip all UNIX path references
          */
-        for(q = filename_end-1; q > filename_start; q--)
+        for(u_char *q = filename_end - 1; q > filename_start; q--)
             if(*q == '\\' || *q == '/') {
-                filename_start = q+1;
+                filename_start = q + 1;
                 break;
             }
 
         upload_ctx->file_name.len = filename_end - filename_start;
         upload_ctx->file_name.data = ngx_palloc(upload_ctx->request->pool, upload_ctx->file_name.len + 1);
-        
+
         if(upload_ctx->file_name.data == NULL)
             return NGX_UPLOAD_NOMEM;
 
-        strncpy((char*)upload_ctx->file_name.data, filename_start, filename_end - filename_start);
+        (void) ngx_cpystrn(upload_ctx->file_name.data, filename_start, upload_ctx->file_name.len + 1);
     }
 
-    fieldname_start = p;
+    fieldname_start = ngx_strnstr(start, FIELDNAME_STRING, last - start);
 
-//    do{
-        fieldname_start = strstr(fieldname_start, FIELDNAME_STRING);
-//    }while((fieldname_start != 0) && (fieldname_start + sizeof(FIELDNAME_STRING) - 1 == filename_start));
+    if(fieldname_start != NULL) {
+        fieldname_start += sizeof(FIELDNAME_STRING) - 1;
 
-    if(fieldname_start != 0) {
-        fieldname_start += sizeof(FIELDNAME_STRING)-1;
-
+        /*
+         * "name=\"" also matches inside "filename=\"" - when the search
+         * lands there, there is no field name in this header
+         */
         if(fieldname_start != filename_start) {
-            fieldname_end = fieldname_start + strcspn(fieldname_start, "\"");
+            fieldname_end = (u_char *) memchr(fieldname_start, '"', last - fieldname_start);
 
-            if(*fieldname_end != '\"') {
+            if(fieldname_end == NULL) {
                 ngx_log_error(NGX_LOG_ERR, upload_ctx->log, 0,
                                "malformed fieldname in part header");
                 return NGX_UPLOAD_MALFORMED;
@@ -3942,7 +4363,7 @@ static ngx_int_t upload_parse_content_disposition(ngx_http_upload_ctx_t *upload_
             if(upload_ctx->field_name.data == NULL)
                 return NGX_UPLOAD_NOMEM;
 
-            strncpy((char*)upload_ctx->field_name.data, fieldname_start, fieldname_end - fieldname_start);
+            (void) ngx_cpystrn(upload_ctx->field_name.data, fieldname_start, fieldname_end - fieldname_start + 1);
         }
     }
 
@@ -3979,11 +4400,12 @@ static ngx_int_t upload_parse_part_header(ngx_http_upload_ctx_t *upload_ctx, cha
         }
 
         upload_ctx->content_type.data = ngx_pcalloc(upload_ctx->request->pool, upload_ctx->content_type.len + 1);
-        
+
         if(upload_ctx->content_type.data == NULL)
             return NGX_UPLOAD_NOMEM; // Unable to allocate memory for string
 
-        strncpy((char*)upload_ctx->content_type.data, content_type_str, upload_ctx->content_type.len);
+        /* buffer is zeroed by ngx_pcalloc, so the result stays NUL-terminated */
+        ngx_memcpy(upload_ctx->content_type.data, content_type_str, upload_ctx->content_type.len);
     }
 
     return NGX_OK;
@@ -4124,8 +4546,16 @@ ngx_http_upload_validate_session_id(ngx_str_t *session_id) {
     while(p != q) {
         if(!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
             /*|| *p == '_' || *p == '-')) small hack*/
-	    || *p == '_' || *p == '-' || *p == '.')) 
+	    || *p == '_' || *p == '-' || *p == '.'))
         {
+            return NGX_ERROR;
+        }
+
+        /*
+         * Dots are allowed so that names like "1112.txt" keep working, but a
+         * ".." sequence would escape the store/state directory, so forbid it.
+         */
+        if(*p == '.' && (size_t)(q - p) >= 2 && p[1] == '.') {
             return NGX_ERROR;
         }
 
@@ -4156,8 +4586,10 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
 
     content_type = &headers_in->content_type->value;
 
-    if(ngx_strncasecmp(content_type->data, (u_char*) MULTIPART_FORM_DATA_STRING,
-        sizeof(MULTIPART_FORM_DATA_STRING) - 1)) {
+    if(content_type->len < sizeof(MULTIPART_FORM_DATA_STRING) - 1
+        || ngx_strncasecmp(content_type->data, (u_char*) MULTIPART_FORM_DATA_STRING,
+            sizeof(MULTIPART_FORM_DATA_STRING) - 1) != 0)
+    {
 
         if(!ulcf->resumable_uploads) {
             ngx_log_error(NGX_LOG_ERR, upload_ctx->log, 0,
@@ -4182,11 +4614,23 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
                 i = 0;
             }
 
-            if(!strncasecmp(CONTENT_DISPOSITION_STRING, (char*)header[i].key.data, sizeof(CONTENT_DISPOSITION_STRING) - 1 - 1)) {
+            /*
+             * Header keys are not NUL-terminated: match on exact key length
+             * (the constants carry the trailing colon, keys do not)
+             */
+            if(header[i].key.len == sizeof(CONTENT_DISPOSITION_STRING) - 2
+                && ngx_strncasecmp(header[i].key.data,
+                    (u_char *) CONTENT_DISPOSITION_STRING,
+                    sizeof(CONTENT_DISPOSITION_STRING) - 2) == 0)
+            {
                 if(upload_parse_content_disposition(upload_ctx, &header[i].value)) {
                     ngx_log_error(NGX_LOG_INFO, upload_ctx->log, 0,
                         "invalid Content-Disposition header");
-                    return NGX_ERROR;
+                    /*
+                     * NGX_ERROR would silently close the connection; the
+                     * client deserves a 400 for a malformed header.
+                     */
+                    return NGX_HTTP_BAD_REQUEST;
                 }
 
                 upload_ctx->is_file = 1;
@@ -4194,38 +4638,54 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
                 upload_ctx->raw_input = 1;
         
                 upload_ctx->data_handler = upload_process_raw_buf;
-            }else if(!strncasecmp(SESSION_ID_STRING, (char*)header[i].key.data, sizeof(SESSION_ID_STRING) - 1 - 1)
-                || !strncasecmp(X_SESSION_ID_STRING, (char*)header[i].key.data, sizeof(X_SESSION_ID_STRING) - 1 - 1))
+            }else if((header[i].key.len == sizeof(SESSION_ID_STRING) - 2
+                    && ngx_strncasecmp(header[i].key.data,
+                        (u_char *) SESSION_ID_STRING,
+                        sizeof(SESSION_ID_STRING) - 2) == 0)
+                || (header[i].key.len == sizeof(X_SESSION_ID_STRING) - 2
+                    && ngx_strncasecmp(header[i].key.data,
+                        (u_char *) X_SESSION_ID_STRING,
+                        sizeof(X_SESSION_ID_STRING) - 2) == 0))
             {
                 if(header[i].value.len == 0) {
                     ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                                    "empty Session-ID in header");
-                    return NGX_ERROR;
+                    return NGX_HTTP_BAD_REQUEST;
                 }
 
                 if(ngx_http_upload_validate_session_id(&header[i].value) != NGX_OK) {
                     ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                                    "invalid Session-ID in header");
-                    return NGX_ERROR;
+                    return NGX_HTTP_BAD_REQUEST;
                 }
 
                 upload_ctx->session_id = header[i].value;
 
                 ngx_log_debug1(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                                "session id %V", &upload_ctx->session_id);
-            }else if(!strncasecmp(CONTENT_RANGE_STRING, (char*)header[i].key.data, sizeof(CONTENT_RANGE_STRING) - 1 - 1) 
-                || !strncasecmp(X_CONTENT_RANGE_STRING, (char*)header[i].key.data, sizeof(X_CONTENT_RANGE_STRING) - 1 - 1))
+            }else if((header[i].key.len == sizeof(CONTENT_RANGE_STRING) - 2
+                    && ngx_strncasecmp(header[i].key.data,
+                        (u_char *) CONTENT_RANGE_STRING,
+                        sizeof(CONTENT_RANGE_STRING) - 2) == 0)
+                || (header[i].key.len == sizeof(X_CONTENT_RANGE_STRING) - 2
+                    && ngx_strncasecmp(header[i].key.data,
+                        (u_char *) X_CONTENT_RANGE_STRING,
+                        sizeof(X_CONTENT_RANGE_STRING) - 2) == 0))
             {
                 if(header[i].value.len == 0) {
                     ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                                    "empty Content-Range in part header");
-                    return NGX_ERROR;
+                    return NGX_HTTP_BAD_REQUEST;
                 }
 
-                if(strncasecmp((char*)header[i].value.data, BYTES_UNIT_STRING, sizeof(BYTES_UNIT_STRING) - 1)) {
+                if(header[i].value.len < sizeof(BYTES_UNIT_STRING) - 1
+                    || ngx_strncasecmp(header[i].value.data,
+                        (u_char *) BYTES_UNIT_STRING,
+                        sizeof(BYTES_UNIT_STRING) - 1) != 0)
+                {
                     ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                                    "unsupported range unit");
-                    return NGX_ERROR;
+                    return NGX_HTTP_BAD_REQUEST;
                 }
 
                 s.data = (u_char*)(char*)header[i].value.data + sizeof(BYTES_UNIT_STRING) - 1;
@@ -4234,7 +4694,7 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
                 if(ngx_http_upload_parse_range(&s, &upload_ctx->content_range_n) != NGX_OK) {
                     ngx_log_debug2(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
                                    "invalid range %V (%V)", &s, &header[i].value);
-                    return NGX_ERROR;
+                    return NGX_HTTP_BAD_REQUEST;
                 }
 
                 ngx_log_debug3(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
@@ -4288,8 +4748,12 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
         boundary_end_ptr = content_type->data + content_type->len;
     }
     else{
-        // Find colon in content type string, which terminates mime type
-        mime_type_end_ptr = (u_char*) ngx_strchr(content_type->data, ';');
+        /*
+         * Find colon in content type string, which terminates mime type.
+         * The header value is not NUL-terminated, so all the scans below
+         * are bounded by content_type->len.
+         */
+        mime_type_end_ptr = (u_char*) memchr(content_type->data, ';', content_type->len);
 
         upload_ctx->boundary.data = 0;
 
@@ -4299,7 +4763,8 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
             return NGX_UPLOAD_MALFORMED;
         }
 
-        boundary_start_ptr = ngx_strstrn(mime_type_end_ptr, BOUNDARY_STRING, sizeof(BOUNDARY_STRING) - 2);
+        boundary_start_ptr = ngx_strnstr(mime_type_end_ptr, BOUNDARY_STRING,
+            (content_type->data + content_type->len) - mime_type_end_ptr);
 
         if(boundary_start_ptr == NULL) {
             ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
@@ -4308,7 +4773,15 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
         }
 
         boundary_start_ptr += sizeof(BOUNDARY_STRING) - 1;
-        boundary_end_ptr = boundary_start_ptr + strcspn((char*)boundary_start_ptr, " ;\n\r");
+
+        for(boundary_end_ptr = boundary_start_ptr;
+            boundary_end_ptr < content_type->data + content_type->len
+                && *boundary_end_ptr != ' ' && *boundary_end_ptr != ';'
+                && *boundary_end_ptr != '\n' && *boundary_end_ptr != '\r';
+            boundary_end_ptr++)
+        {
+            /* void */
+        }
 
         if(boundary_end_ptr == boundary_start_ptr) {
             ngx_log_debug0(NGX_LOG_DEBUG_CORE, upload_ctx->log, 0,
@@ -4347,12 +4820,16 @@ static ngx_int_t upload_parse_request_headers(ngx_http_upload_ctx_t *upload_ctx,
 static ngx_int_t /* {{{ ngx_http_upload_parse_range */
 ngx_http_upload_parse_range(ngx_str_t *range, ngx_http_upload_range_t *range_n)
 {
-    u_char *p = range->data;
-    u_char *last = range->data + range->len;
-    off_t  *field = &range_n->start;
+    u_char *p;
+    u_char *last;
+    off_t  *field;
 
     if(range_n == NULL)
         return NGX_ERROR;
+
+    p = range->data;
+    last = range->data + range->len;
+    field = &range_n->start;
 
     do{
         *field = 0;
@@ -4360,6 +4837,10 @@ ngx_http_upload_parse_range(ngx_str_t *range, ngx_http_upload_range_t *range_n)
         while(p < last) {
 
             if(*p >= '0' && *p <= '9') {
+                if(*field > (NGX_MAX_OFF_T_VALUE - (*p - '0')) / 10) {
+                    return NGX_ERROR;   /* value would overflow off_t */
+                }
+
                 (*field) = (*field) * 10 + (*p - '0');
             }
             else if(*p == '-') {
@@ -4560,6 +5041,17 @@ upload_process_raw_buf(ngx_http_upload_ctx_t *upload_ctx, u_char *start, u_char 
     ngx_int_t rc;
 
 	if(start == end) {
+        if(!upload_ctx->started) {
+            /*
+             * End of body without a single data byte (an h2 stream that
+             * carried no DATA frames): the file was never started, so
+             * there is nothing to finish or abort - reject the request.
+             */
+            ngx_log_error(NGX_LOG_ERR, upload_ctx->log, 0,
+                          "empty request body for raw upload");
+            return NGX_HTTP_BAD_REQUEST;
+        }
+
         if(!upload_ctx->discard_data)
             upload_finish_file(upload_ctx);
         else

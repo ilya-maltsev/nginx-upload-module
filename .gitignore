@@ -1,3 +1,11 @@
 /t/servroot
 *.gcov
+/core.*
 /nginx/
+/docker/cache/nginx-*.tar.gz
+/docker/cache/nginx-*.tar.gz.sha256
+/docker/cache/*.part
+!/docker/cache/.gitkeep
+/docker/.env
+# optional local drops (downloaded dists, never committed)
+/tests/inputs/

@@ -1,0 +1,11 @@
+[base]
+name=RedOS - Base
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-RED-SOFT
+mirrorlist=file:///etc/yum.repos.d/mirrors-base.txt
+fastestmirror=1
+enabled=1
+# Некоторые зеркала repo3.red-soft.ru / repo1.red-soft.ru отдают цепочку
+# сертификатов, не верифицируемую CA из образа.
+# Целостность пакетов обеспечивает gpgcheck=1 (GPG-ключ РЕД СОФТ в образе).
+sslverify=0

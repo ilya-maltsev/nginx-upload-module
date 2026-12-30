@@ -1,0 +1,2 @@
+https://repo3.red-soft.ru/redos/8.0c/$basearch/os
+https://mirror.yandex.ru/redos/8.0c/$basearch/os

@@ -1,5 +1,58 @@
 master (unreleased)
 * Added feature: http2 support. Thanks to Frankie Dintino.
+* Security: CryptoPro hash calculation no longer goes through a shell:
+  the old popen() ran "cpverify -mk <path> ..." where <path> contained
+  client-controlled data (upload_store/$Folder + X-Session-ID), so shell
+  metacharacters were executed as nginx. cpverify is now executed via
+  fork/execv with a real argv.
+* Security: ".." in X-Session-IDs and in the evaluated upload_store /
+  upload_state_store paths (e.g. a Folder header) is rejected with
+  400 Bad Request instead of allowing writes outside the storage root.
+* Security: all parsing of request header values switched to bounded
+  operations (modern nginx header values are not NUL-terminated);
+  overflow-safe off_t range parsing; capacity check before writing a
+  range-header entry; merge_ranges no longer proceeds when ngx_fd_info
+  fails; merge_buffer_size below half a memory page is raised to it.
+* Bugfix: NULL dereference of r->headers_in.content_length on HTTP/2/3
+  requests that carry no Content-Length header (worker SIGSEGV); the
+  header is now rewritten only when present and the forwarded length is
+  taken from content_length_n.
+* Bugfix: upload variables ($upload_*, checksums, crc32, file_size,
+  content_range) return not-found when no upload context exists for the
+  request; copy-paste NULL-check on the state_store_path allocation fixed.
+* HTTP/2: request bodies without Content-Length are accepted only on
+  genuine HTTP/2 streams (core reader with request_body_no_buffering);
+  HTTP/1.1 bodies, including Transfer-Encoding: chunked, still require
+  Content-Length and are refused with 400.
+* Security: an HTTP/2 HEADERS frame ending the stream with no body
+  (END_STREAM, no DATA, no Content-Length) no longer reaches the data
+  handlers: it would finalize a file that was never started and
+  dereference the NULL cleanup pointer (worker SIGSEGV, unauthenticated
+  remote DoS).  Such streams are answered 400 Bad Request, and the
+  finish/abort handlers additionally refuse to touch a file that was
+  never started.
+* Security: the cpverify subprocess is bounded by the new
+  gost_hash_timeout directive (default 30 seconds, 0 = unlimited) - a
+  wedged CryptoPro container layer no longer blocks the worker forever;
+  cpverify exiting non-zero or being killed publishes no GOST-Hash
+  header; a failed waitpid() is no longer treated as a successful run;
+  upload_aggregate_form_field output is produced before the GOST-Hash
+  header so a rollback can never leave a lone hash behind.
+* Security: malformed upload request headers (Content-Disposition,
+  Session-ID/X-Session-ID, Content-Range/X-Content-Range unit or syntax)
+  are answered with 400 Bad Request instead of silently closing the
+  connection without any response.
+* Bugfix: the hashed directory levels of upload_state_store are created
+  when a resumable upload starts; previously the state-file open failed
+  with ENOENT on a fresh installation and every range merge failed.
+* Bugfix: short reads and short writes inside merge_ranges are treated
+  as failures (a short positive return code used to be accepted as
+  success) and a failed ftruncate() of the state file now aborts the
+  merge instead of being ignored.
+* Tested against nginx 1.30.9: runtime acceptance suite in tests/
+  (67 checks; 70 with a real CryptoPro distribution), reproducible
+  docker environment in docker/ (builds nginx + this module and runs
+  the suite).
 
 Version 2.2.1
  * Added feature: SHA-256 and SHA-512

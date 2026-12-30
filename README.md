@@ -27,7 +27,16 @@ protocol.
     * [upload_max_output_body_len](#upload_max_output_body_len)
     * [upload_tame_arrays](#upload_tame_arrays)
     * [upload_pass_args](#upload_pass_args)
+    * [upload_merge_buffer_size](#upload_merge_buffer_size)
+    * [upload_range_header_buffer_size](#upload_range_header_buffer_size)
+    * [upload_empty_fiels_names](#upload_empty_fiels_names)
+    * [upload_add_header](#upload_add_header)
+    * [gost_hash_calc](#gost_hash_calc)
+    * [gost_hash_timeout](#gost_hash_timeout)
+* [CryptoPro GOST hashes](#crypto-pro-gost-hashes)
+* [HTTP/2 support](#http-2-support)
 * [Example configuration](#example-configuration)
+* [Build and test](#build-and-test)
 * [License](#license)
 
 ## Description
@@ -160,6 +169,11 @@ the end of processing of one part of original request body.
 **Warning:**: variables `$upload_file_md5`, `$upload_file_md5_uc`,
 `$upload_file_sha1`, and `$upload_file_sha1_uc` use additional
 resources to calculate MD5 and SHA1 checksums.
+
+GOST R 34.11 hashes are not part of this set: they are computed
+externally (`cpverify`) after the file is stored, so no variable exists
+for them — the value is exposed only as the `GOST-Hash` response
+header, see [CryptoPro GOST hashes](#crypto-pro-gost-hashes).
 
 Usage example:
 
@@ -309,6 +323,141 @@ location /internal_upload/ {
 In this example backend gets request URI "/upload?id=5". In case of
 `upload_pass_args off` backend gets "/upload".
 
+### upload_merge_buffer_size
+
+**Syntax:** <code><b>upload_merge_buffer_size</b> <i>size</i></code><br>
+**Default:** page size<br>
+**Context:** `main,server,location`
+
+Size in bytes of the buffer used when merging uploaded ranges into the
+state file. Values below half a memory page are raised to half a page.
+
+### upload_range_header_buffer_size
+
+**Syntax:** <code><b>upload_range_header_buffer_size</b> <i>size</i></code><br>
+**Default:** 4k<br>
+**Context:** `main,server,location`
+
+Size in bytes of the buffer that accumulates the `Range` response header
+for resumable uploads (`$upload_content_range` reflects the progress
+reported through it).
+
+### upload_empty_fiels_names
+
+**Syntax:** <code><b>upload_empty_fiels_names</b> on | off</code><br>
+**Default:** `off`<br>
+**Context:** `main,server,location`
+
+Allows form fields with empty names in the uploaded body (directive name
+keeps the historical typo for configuration compatibility).
+
+### upload_add_header
+
+**Syntax:** <code><b>upload_add_header</b> <i>name</i> <i>value</i></code><br>
+**Default:** —<br>
+**Context:** `main,server,location`
+
+Adds a response header with the specified name and value (templates may
+contain upload variables) after the file has been processed.
+
+### gost_hash_calc
+
+**Syntax:** <code><b>gost_hash_calc</b> on | off</code><br>
+**Default:** `off`<br>
+**Context:** `main,server,location`
+
+Enables GOST R 34.11 hash calculation of the stored file via the external
+`cpverify` binary; see [CryptoPro GOST hashes](#crypto-pro-gost-hashes).
+
+### gost_hash_timeout
+
+**Syntax:** <code><b>gost_hash_timeout</b> `seconds`</code><br>
+**Default:** `30`<br>
+**Context:** `main,server,location`
+
+How long a single `cpverify` run may take.  When the deadline expires the
+process is killed and the request is served without the `GOST-Hash` header
+(the upload itself is unaffected).  `0` disables the deadline.
+
+## CryptoPro GOST hashes
+
+With `gost_hash_calc on` the module computes a GOST R 34.11 hash of the
+stored file and returns it in the `GOST-Hash` response header. The client
+picks the algorithm with the `Hash-Mode` request header (case-insensitive):
+
+| `Hash-Mode` | algorithm | `GOST-Hash` value |
+|---|---|---|
+| `GR3411` | GOST R 34.11-94 | 64 hex digits |
+| `GR3411_2012_256` | GOST R 34.11-2012, 256-bit | 64 hex digits |
+| `GR3411_2012_512` | GOST R 34.11-2012, 512-bit | 128 hex digits |
+
+A request without `Hash-Mode` is served without a hash; an unrecognized
+value is logged (`Hash-Mode is malformed …`) and the hash is skipped. In
+both cases the upload itself is unaffected.
+
+Requesting a hash — a normal raw upload plus the `Hash-Mode` header:
+
+```
+curl -X POST http://files.example.com/upload-sync/ \
+  -H 'Folder: myfolder' \
+  -H 'Content-Disposition: attachment' \
+  -H 'X-Session-ID: report.pdf' \
+  -H 'Hash-Mode: GR3411_2012_256' \
+  --data-binary @report.pdf
+```
+
+The response is the usual upload answer plus one header:
+
+```
+HTTP/1.1 200 OK             (with upload_pass: the backend's status)
+GOST-Hash: 6b31ff5ce…          (64 hex digits; 128 for GR3411_2012_512)
+```
+
+For a resumable upload add `Content-Range` to each part request as
+usual; only the request that completes the file answers with
+`GOST-Hash`:
+
+```
+curl -X POST http://files.example.com/upload/ \
+  -H 'Folder: myfolder' \
+  -H 'Content-Disposition: attachment' \
+  -H 'X-Session-ID: big.iso' \
+  -H 'Hash-Mode: GR3411_2012_512' \
+  -H 'Content-Range: bytes 0-1048575/4194304' \
+  --data-binary @part1.bin      # -> 201 Created, no GOST-Hash yet
+```
+
+After the file is stored, the module runs
+
+```
+/opt/cprocsp/bin/amd64/cpverify -mk <stored-file-path> -alg <Hash-Mode> [-inverted_halfbytes 1]
+```
+
+(`-inverted_halfbytes 1` is passed for `GR3411`, the CryptoPro default
+for that algorithm) and copies the hash printed on the first line of
+stdout verbatim into the header. With resumable uploads
+(`upload_resumable on`) the hash covers the complete merged file and is
+added to the final response only — intermediate part responses never
+carry it.
+
+The hash runs synchronously: the request completes once `cpverify` exits
+or the `gost_hash_timeout` deadline expires. The binary comes from
+CryptoPro CSP (`lsb-cprocsp-rdr-64` package); hash-only mode needs no
+license. If the binary is missing, times out or exits non-zero, the
+request is served normally and the `GOST-Hash` header is omitted (the
+error is logged). The binary is executed with a real argv
+(`fork`/`execv`) — shell metacharacters in storage paths are inert.
+
+## HTTP/2 support
+
+Uploads work over HTTP/2 as well as HTTP/1.x. Because HTTP/2 (and above)
+allows bodies with no `Content-Length` header, such requests are handled
+by nginx's core body reader — but **only on genuine HTTP/2 streams**:
+HTTP/1.1 bodies still require `Content-Length`, and e.g.
+`Transfer-Encoding: chunked` is refused with 400. Bodies of unknown
+length over HTTP/3 are likewise refused (400), matching the module's
+HTTP/1.x contract.
+
 ## Example configuration
 
 ```nginx
@@ -357,6 +506,32 @@ server {
 <input type="submit" name="submit" value="Upload">
 </form>
 ```
+
+## Build and test
+
+As a dynamic module, build nginx with `--with-compat` (and the same
+configure args the module will use; `--with-debug` if your config logs at
+`debug` level):
+
+```sh
+./configure --with-compat --add-dynamic-module=<path-to-this-repo> <core args>
+make modules    # objs/ngx_http_upload_module.so
+```
+
+`load_module` is a **main-context** directive — put it (or an
+`include /etc/nginx/modules/*.conf;`) at the TOP LEVEL of `nginx.conf`,
+before `events {}`. Swapping the `.so` requires a full nginx restart;
+`nginx -s reload` does not re-dlopen modules.
+
+The repository ships a reproducible test environment: **docker/**
+(RED OS 8.0c base image; compiles nginx 1.30.9 + this module, deploys the
+acceptance config from **tests/** and runs the suite — expected
+`RESULT: 67 passed, 0 failed` without CryptoPro, 70 with it; see
+[docker/README.md](docker/README.md)). The suite covers the raw and
+multipart flows, resumable ranges, checksum variables (md5/sha1/sha256/
+sha512/crc32 vs reference digests), GOST hashing (hermetic fake `cpverify`
+plus optional real-CryptoPro comparison), header/path validation and
+HTTP/2 behaviour.
 
 ## License
 
